@@ -11,8 +11,17 @@ import sys
 import sqlite3
 from pathlib import Path
 
-# Add src directory to Python path
-project_root = Path(__file__).parent.parent
+def get_project_root() -> Path:
+    """Return the repository root.
+
+    A function, not a module-level constant, so that tests (and anything else
+    that needs an isolated tree) can point setup at a temporary directory
+    instead of writing into the developer's real checkout.
+    """
+    return Path(__file__).resolve().parent.parent
+
+
+project_root = get_project_root()
 sys.path.insert(0, str(project_root / "src"))
 
 from src.utils.config_loader import create_config_loader
@@ -110,8 +119,18 @@ def setup_config_files():
     """Create default configuration files if they don't exist."""
     print("Setting up configuration files...")
 
-    config_loader = create_config_loader()
-    config_dir = Path(config_loader.config_dir)
+    # Bind the loader to this project's data directory explicitly. The
+    # zero-argument form resolves relative to the *installed package* (or
+    # $MISFITS_CONFIG_DIR), so setup would write into the wrong tree when it
+    # is run from a checkout - and, worse, tests doing the same thing write
+    # into the developer's working copy.
+    #
+    # The directory then comes from the loader (data_dir()), not from a
+    # second independent calculation, so there is exactly one source of truth
+    # for "where do configs live" and a caller that injects a loader also
+    # controls the destination.
+    config_loader = create_config_loader(str(get_project_root() / "data"))
+    config_dir = config_loader.data_dir()
 
     # Create config directory if it doesn't exist
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -171,7 +190,7 @@ def setup_directories():
     ]
 
     for directory in directories:
-        dir_path = project_root / directory
+        dir_path = get_project_root() / directory
         dir_path.mkdir(parents=True, exist_ok=True)
         print(f"✓ Directory ready: {directory}")
 
@@ -260,7 +279,8 @@ def main():
     print("=" * 50)
 
     # Change to project root directory
-    os.chdir(project_root)
+    root = get_project_root()
+    os.chdir(root)
 
     try:
         # Check dependencies first

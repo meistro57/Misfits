@@ -161,13 +161,10 @@ class MisfitsGame:
             )
             llm_configs.append(config)
 
-        # Add mock provider as fallback if no real providers configured
         if not llm_configs:
-            llm_configs.append(LLMConfig(provider=LLMProvider.OLLAMA))  # Will use mock
+            llm_configs.append(LLMConfig(provider=LLMProvider.MOCK, model="mock"))
 
-        primary_provider = LLMProvider.OLLAMA  # Default primary
-        if llm_configs:
-            primary_provider = llm_configs[0].provider
+        primary_provider = llm_configs[0].provider
 
         self.llm_interface = LLMInterface(llm_configs, primary_provider)
         await self.llm_interface.__aenter__()
@@ -175,6 +172,26 @@ class MisfitsGame:
         # Test connection
         health = await self.llm_interface.check_all_providers_health()
         logging.info(f"LLM provider health: {health}")
+
+        # If nothing reachable is configured, fall back to the mock provider
+        # rather than letting every tick return an error response. One clear
+        # warning, once, at startup - not a message per tick.
+        real_providers_healthy = any(
+            ok for name, ok in health.items() if name != LLMProvider.MOCK.value
+        )
+        if not real_providers_healthy:
+            if LLMProvider.MOCK not in self.llm_interface.providers:
+                self.llm_interface.providers[LLMProvider.MOCK] = MockLLMProvider(
+                    LLMConfig(provider=LLMProvider.MOCK, model="mock")
+                )
+            self.llm_interface.primary_provider = LLMProvider.MOCK
+            logging.warning(
+                "No configured LLM provider is reachable (%s). "
+                "Running in MOCK mode: characters will respond with canned text "
+                "and no real language model is involved. Install and start Ollama "
+                "to get real behaviour.",
+                health or "no real providers configured",
+            )
 
     def _initialize_memory_system(self):
         """Initialize memory system."""
@@ -464,6 +481,16 @@ async def main():
     return 0
 
 
+def cli() -> int:
+    """Synchronous entry point.
+
+    `main` is a coroutine function, so a console script pointing straight at
+    `main:main` hands back an un-awaited coroutine and exits 0 with
+    "coroutine 'main' was never awaited". Console scripts must target a plain
+    function; `cli` is that function.
+    """
+    return asyncio.run(main())
+
+
 if __name__ == "__main__":
-    exit_code = asyncio.run(main())
-    sys.exit(exit_code)
+    sys.exit(cli())

@@ -7,7 +7,7 @@ that can dramatically alter the game world and character relationships.
 
 import random
 import time
-from typing import Dict, List, Any, Optional, Callable
+from typing import Dict, List, Any, Optional, Callable, Tuple
 from dataclasses import dataclass
 from enum import Enum
 

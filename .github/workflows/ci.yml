@@ -1,0 +1,101 @@
+name: CI
+
+# What this gate exists for.
+#
+# Before this workflow the repository had no CI at all, and a NameError in
+# src/world/chaos_events.py shipped on main because nothing ever executed the
+# code on a push. `python -m compileall` does NOT catch that class of bug (it
+# only checks syntax); importing the module does, because annotations are
+# evaluated at class-body time.
+#
+# The steps are ordered cheapest-and-most-general first, so a broken import
+# fails in seconds instead of after a full dependency install.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 is the declared floor in pyproject.toml; 3.12 is what the
+        # maintainer actually runs. Testing only one hides floor breakage.
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # --- The checks that actually matter -------------------------------
+      #
+      # Import first, on its own. This is the check that would have caught the
+      # shipped NameError, and it is the one that must never be relaxed.
+
+      - name: Import the package
+        run: python -c "import main, src; print('imports OK')"
+
+      - name: Import every module in the tree
+        run: |
+          python - <<'PY'
+          import importlib, pathlib, sys
+          failed = []
+          for path in sorted(pathlib.Path("src").rglob("*.py")):
+              mod = ".".join(path.with_suffix("").parts)
+              if mod.endswith(".__init__"):
+                  mod = mod[: -len(".__init__")]
+              try:
+                  importlib.import_module(mod)
+              except Exception as exc:
+                  failed.append(f"{mod}: {type(exc).__name__}: {exc}")
+          if failed:
+              print("Import failures:", *failed, sep="\n  ")
+              sys.exit(1)
+          print("all modules import cleanly")
+          PY
+
+      - name: Tests
+        run: python -m pytest -q
+
+      # --- Lint ----------------------------------------------------------
+      #
+      # F821 (undefined name) and F811 (redefinition) are hard errors: they are
+      # the same family of bug as the shipped NameError, and today the tree is
+      # clean of both, so the gate can be strict immediately.
+      #
+      # F401 (unused import) and F841 (unused variable) are NOT gated yet.
+      # There were 20 such hits on the day this workflow was added, several in
+      # files outside the current repair's ownership. A gate that is red on
+      # day one gets disabled, so these run in a non-blocking report step and
+      # are burnt down in a follow-up.
+
+      - name: Lint - undefined names and redefinitions (blocking)
+        run: |
+          pip install flake8
+          flake8 --select=F821,F811 src/ main.py scripts/
+
+      - name: Lint - dead imports and variables (non-blocking)
+        continue-on-error: true
+        run: |
+          pip install flake8
+          flake8 --select=F401,F841 src/ main.py scripts/ || true
+
+      - name: Wheel builds
+        run: python -m build --wheel --outdir dist

@@ -133,8 +133,15 @@ class ConfigValidator:
         if config.max_tokens <= 0:
             self.errors.append(f"Max tokens must be positive for {name}")
 
-        if config.port <= 0 or config.port > 65535:
-            self.errors.append(f"Invalid port number for {name}")
+        # Port only means something for providers reached over the network.
+        # A local/in-process provider legitimately has no port, so validating
+        # it here would reject a valid configuration and (because a single
+        # error discards the whole file in favour of defaults) silently move
+        # the user onto different provider settings than they wrote.
+        network_providers = {"ollama", "lm_studio", "gpt4all", "openai_compatible"}
+        if config.provider in network_providers:
+            if config.port <= 0 or config.port > 65535:
+                self.errors.append(f"Invalid port number for {name}")
 
     def _validate_database_config(self, config: DatabaseConfig):
         """Validate database configuration."""
@@ -355,6 +362,10 @@ class ConfigLoader:
             )
         )
 
+    def data_dir(self) -> Path:
+        """Public accessor for this loader's configuration directory."""
+        return Path(self.config_dir)
+
     def save_default_config(self, filename: str = "game_config.yaml"):
         """Save default configuration to file."""
         default_config = self.create_default_config()
@@ -461,10 +472,33 @@ class ConfigLoader:
 
 
 def create_config_loader(config_dir: str = None) -> ConfigLoader:
-    """Create configuration loader with optional custom directory."""
+    """Create configuration loader with optional custom directory.
+
+    Resolution order when no directory is given:
+
+    1. $MISFITS_CONFIG_DIR, if set.
+    2. ./data, if it contains game_config.yaml - the copy the person running
+       the game actually wrote. This is the normal case: a user edits their
+       own config and expects it to be read.
+    3. <package>/data - the shipped defaults, used when there is no local
+       configuration yet.
+
+    Step 2 is the important one. Skipping it means every user config is
+    silently ignored in favour of the pristine copy that never changes, and
+    the game then behaves as if their file does not exist, with no error.
+    """
     if config_dir is None:
-        # Default to 'data' directory in project
-        project_root = Path(__file__).parent.parent.parent
-        config_dir = str(project_root / "data")
+        env_dir = os.getenv("MISFITS_CONFIG_DIR")
+        if env_dir:
+            return ConfigLoader(env_dir)
+
+        local_data = Path.cwd() / "data"
+        if (local_data / "game_config.yaml").exists():
+            return ConfigLoader(str(local_data))
+
+        # Resolved from __file__ so an editable install points at the source
+        # tree and a wheel points at site-packages. A build-time absolute path
+        # would be wrong for every machine except the one that built it.
+        config_dir = str(Path(__file__).resolve().parent.parent.parent / "data")
 
     return ConfigLoader(config_dir)

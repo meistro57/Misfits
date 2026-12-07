@@ -5,9 +5,93 @@ This module contains the central AI personality system that generates
 dynamic character behavior, dialogue, and decision-making.
 """
 
+import logging
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
+
+logger = logging.getLogger(__name__)
+
+# Issue #7: the action vocabulary the decision prompt may ask for and the
+# dispatcher may act on. Kept as plain strings (not the ActionType enum) because
+# ActionType lives in world_tick.py and importing it here would be circular;
+# tests/test_action_contract.py asserts the two lists stay identical.
+ACTION_VOCABULARY: List[str] = [
+    "idle", "move", "talk", "interact", "work", "eat", "sleep",
+    "socialize", "prank", "argue", "flirt", "hide", "explore",
+]
+
+# Words a model actually emits, mapped onto the closed vocabulary.
+# Deliberately explicit and finite: a synonym table that grows by guesswork is
+# how "nearest valid action" becomes "arbitrary valid action".
+ACTION_SYNONYMS: Dict[str, str] = {
+    "go": "move", "walk": "move", "run": "move", "wander": "move",
+    "approach": "move", "head": "move", "travel": "move", "enter": "move",
+    "chat": "talk", "speak": "talk", "say": "talk", "tell": "talk",
+    "converse": "talk", "ask": "talk", "greet": "talk",
+    "rest": "sleep", "nap": "sleep", "doze": "sleep", "relax": "sleep",
+    "consume": "eat", "drink": "eat", "snack": "eat", "cook": "eat",
+    "tease": "prank", "trick": "prank", "joke": "prank",
+    "touch": "interact", "use": "interact", "pick_up": "interact",
+    "examine": "interact", "inspect": "interact", "open": "interact",
+    "hang_out": "socialize", "mingle": "socialize", "join": "socialize",
+    "hang out": "socialize", "pick_up": "interact",
+    "fight": "argue", "confront": "argue", "insult": "argue", "quarrel": "argue",
+    "romance": "flirt", "compliment": "flirt",
+    "avoid": "hide", "retreat": "hide",
+    "investigate": "explore", "search": "explore", "look": "explore",
+    "wait": "idle", "think": "idle", "nothing": "idle", "observe": "idle",
+}
+
+
+def normalize_action(raw: Optional[str]) -> str:
+    """Map free-text model output onto the closed ACTION_VOCABULARY.
+
+    Returns a member of ACTION_VOCABULARY or the sentinel "unknown". Never
+    raises, never returns the raw sentence: the whole point of #7 is that an
+    unexecutable intention must not become a world event or a stored memory.
+
+    Matching order: exact word after case/whitespace/punctuation normalisation;
+    then the first synonym keyword appearing in the phrase; then "unknown".
+    "unknown" is NOT silently converted to "idle" here - the caller decides and
+    records it, so a rising unknown rate stays visible.
+    """
+    if not raw or not isinstance(raw, str):
+        return "unknown"
+
+    # lower, strip markdown/quotes/bullets/punctuation, collapse whitespace
+    text = raw.strip().lower()
+    text = text.strip(" \t\n\r*`\"'.!?:;,[](){}")
+    text = " ".join(text.split())
+    if not text:
+        return "unknown"
+
+    if text in ACTION_VOCABULARY:
+        return text
+
+    # whole-phrase synonyms (checked before word scanning so "hang out" wins)
+    phrase = text.replace("-", "_").replace(" ", "_")
+    if phrase in ACTION_SYNONYMS:
+        return ACTION_SYNONYMS[phrase]
+
+    # Contiguous multi-word keys ("hang out", "pick up") must beat the single
+    # words they contain; otherwise "hang out with Alice" resolves to "hang".
+    multiword = sorted(
+        (k for k in ACTION_SYNONYMS if "_" in k), key=len, reverse=True
+    )
+    for key in multiword:
+        if key.replace("_", " ") in text:
+            return ACTION_SYNONYMS[key]
+
+    # then the first vocabulary word or synonym keyword, left to right
+    words = text.replace("_", " ").replace("-", " ").split()
+    for word in words:
+        if word in ACTION_VOCABULARY:
+            return word
+        if word in ACTION_SYNONYMS:
+            return ACTION_SYNONYMS[word]
+
+    return "unknown"
 
 
 @dataclass
@@ -49,6 +133,28 @@ class LLMInterface(ABC):
         pass
 
 
+def _llm_text(response: Any) -> str:
+    """Coerce whatever a provider returned into the str this engine parses.
+
+    Issue #6: providers return an LLMResponse object carrying `.text`, while
+    PersonalityCore parsed the value as if it were a string. Rather than assume
+    one shape, accept the shapes that exist: LLMResponse.text, a .content attr,
+    or a plain str. Anything else is a contract violation and is reported as
+    such - silence here is what turned one bad attribute into a whole cast of
+    'confused' characters.
+    """
+    if isinstance(response, str):
+        return response
+    for attr in ("text", "content"):
+        value = getattr(response, attr, None)
+        if isinstance(value, str):
+            return value
+    raise TypeError(
+        "LLM provider returned %r; expected str or an object with .text/.content"
+        % type(response).__name__
+    )
+
+
 class PersonalityCore:
     """Core personality system for individual characters."""
 
@@ -71,7 +177,7 @@ class PersonalityCore:
         # Gather relevant memories
         relevant_memories = []
         if self.memory_system:
-            relevant_memories = self.memory_system.retrieve_relevant_memories(
+            relevant_memories = self.memory_system.query_memories(
                 self.character_id, str(context)
             )
 
@@ -85,8 +191,9 @@ class PersonalityCore:
             'context': context
         })
 
-        # Parse response into ActionDecision
-        return self._parse_ai_response(response)
+        # Parse response into ActionDecision (#6: providers return LLMResponse,
+        # not str - coerce through one place instead of assuming a string).
+        return self._parse_ai_response(_llm_text(response))
 
     async def respond_to_dialogue(self, speaker: str, message: str) -> str:
         """Generate character response to dialogue."""
@@ -109,12 +216,13 @@ class PersonalityCore:
             'message': message
         })
 
-        return response
+        return _llm_text(response)
 
     def _build_decision_prompt(self, context: WorldContext,
                               memories: List[Dict]) -> str:
         """Build AI prompt for decision making."""
 
+        action_vocabulary = ", ".join(ACTION_VOCABULARY)
         prompt = f"""
 You are {self.character_id}, a character with the following personality:
 - Base traits: {', '.join(self.traits.base_traits)}
@@ -136,7 +244,7 @@ and the current situation. Respond with your decision, including any dialogue
 you want to say and your internal thoughts.
 
 Format your response as:
-ACTION: [what you want to do]
+ACTION: [exactly one of these words: {action_vocabulary}]
 TARGET: [who or what you're targeting, if applicable]
 DIALOGUE: [what you say out loud, if anything]
 THOUGHTS: [your internal monologue]
@@ -149,6 +257,7 @@ EMOTION: [your current emotional state]
                               memories: List[Dict]) -> str:
         """Build AI prompt for dialogue response."""
 
+        action_vocabulary = ", ".join(ACTION_VOCABULARY)
         prompt = f"""
 You are {self.character_id}, a character with the following personality:
 - Base traits: {', '.join(self.traits.base_traits)}
@@ -192,6 +301,8 @@ Only provide your spoken response, nothing else.
 
         for line in lines:
             line = line.strip()
+            # Models routinely wrap the label in markdown (**ACTION:**, - ACTION:)
+            line = line.lstrip("-*> ").replace("**", "").strip()
             if line.startswith("ACTION:"):
                 action_type = line[7:].strip()
             elif line.startswith("TARGET:"):
@@ -202,6 +313,18 @@ Only provide your spoken response, nothing else.
                 thoughts = line[9:].strip()
             elif line.startswith("EMOTION:"):
                 emotion = line[8:].strip()
+
+        # Issue #7: the model speaks free text; the dispatcher speaks a closed
+        # vocabulary. Clamp here, at the boundary, and keep the original token so
+        # a rising unknown rate can be seen rather than guessed at.
+        raw_action = action_type
+        action_type = normalize_action(raw_action)
+        if action_type == "unknown":
+            logger.warning(
+                "Character %s emitted unrecognised ACTION %r; clamped to 'idle'. "
+                "It will not be executed and will not become a world event.",
+                self.character_id, raw_action,
+            )
 
         return ActionDecision(
             action_type=action_type,

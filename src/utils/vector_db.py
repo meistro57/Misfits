@@ -7,12 +7,80 @@ memory search using different embedding providers and storage backends.
 
 import numpy as np
 import sqlite3
-import pickle
+import hashlib
+import io
 import json
+import pickle
 from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
 from pathlib import Path
+
+
+EMBEDDING_FORMAT = "np-float64-v1"
+
+
+def serialize_embedding(vector: Any) -> bytes:
+    """Safe, portable embedding serialization (issue #11).
+
+    The old code stored `pickle.dumps(embedding)` in SQLite and restored it with
+    `pickle.loads`. pickle executes arbitrary code from the payload, so anyone
+    who could write the DB file - or ship one - owned the process. Embeddings
+    are numeric arrays; store them as a typed JSON envelope instead.
+
+    Legacy pickle blobs are still read (see deserialize_embedding) because
+    existing saves exist; they are read through a restricted unpickler that only
+    resolves numpy array rebuilds and refuses every other global.
+    """
+    array = np.asarray(vector, dtype=np.float64)
+    payload = {
+        "format": EMBEDDING_FORMAT,
+        "dtype": "float64",
+        "shape": list(array.shape),
+        "data": array.ravel().tolist(),
+    }
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    """Unpickler that can only rebuild numpy arrays, nothing else."""
+
+    _ALLOWED = {
+        ("numpy", "ndarray"),
+        ("numpy", "dtype"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy", "dtype"),
+        ("builtins", "object"),
+    }
+
+    def find_class(self, module: str, name: str):
+        if (module, name) in self._ALLOWED:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(
+            "refusing to load %s.%s from a legacy embedding blob" % (module, name)
+        )
+
+
+def deserialize_embedding(blob: Any) -> np.ndarray:
+    """Restore an embedding written by serialize_embedding (or a legacy pickle)."""
+    if isinstance(blob, (bytes, bytearray)):
+        if blob[:1] == b"{" or blob[:1] == b"\xef":
+            # JSON envelope (possibly utf-8 BOM-free default form)
+            data = json.loads(bytes(blob).decode("utf-8"))
+            return (
+                np.asarray(data["data"], dtype=np.float64)
+                .reshape(tuple(data["shape"]))
+            )
+        # Legacy pickle path: restricted, numpy arrays only.
+        import io
+        return _RestrictedUnpickler(io.BytesIO(bytes(blob))).load()
+    if isinstance(blob, str):
+        data = json.loads(blob)
+        return np.asarray(data["data"], dtype=np.float64).reshape(tuple(data["shape"]))
+    raise ValueError("unsupported embedding blob type: %r" % type(blob).__name__)
 
 
 @dataclass
@@ -51,14 +119,27 @@ class MockEmbeddingProvider(EmbeddingProvider):
         self.dimension = dimension
 
     async def embed_text(self, text: str) -> np.ndarray:
-        """Generate deterministic mock embedding based on text."""
-        # Simple hash-based embedding for testing
-        text_hash = hash(text)
-        np.random.seed(abs(text_hash) % (2**32))
+        """Generate a deterministic mock embedding based on text.
 
-        # Generate random vector and normalize
-        vector = np.random.normal(0, 1, self.dimension)
-        return vector / np.linalg.norm(vector)
+        Issue #11, two defects in the old three lines:
+        - `hash(text)` is salted per process (PYTHONHASHSEED), so the same text
+          gave a different vector on every run - and therefore a different
+          similarity ranking. Use a stable digest instead.
+        - `np.random.seed(...)` mutated the GLOBAL RNG, silently changing the
+          sequence every other caller in the process saw. Use a private
+          Generator, which touches no global state.
+        """
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        seed = int.from_bytes(digest[:8], "big") % (2**32)
+
+        # Private generator: no global RNG mutation.
+        rng = np.random.default_rng(seed)
+        vector = rng.normal(0, 1, self.dimension)
+        norm = np.linalg.norm(vector)
+        if norm == 0:  # pathological, but never divide by zero
+            vector = np.ones(self.dimension)
+            norm = np.linalg.norm(vector)
+        return vector / norm
 
     async def embed_batch(self, texts: List[str]) -> List[np.ndarray]:
         """Generate embeddings for multiple texts."""
@@ -241,7 +322,7 @@ class SQLiteVectorStore(VectorStore):
             cursor = conn.cursor()
 
             # Serialize embedding and metadata
-            embedding_blob = pickle.dumps(vector.embedding)
+            embedding_blob = serialize_embedding(vector.embedding)
             metadata_json = json.dumps(vector.metadata)
 
             cursor.execute("""
@@ -263,7 +344,7 @@ class SQLiteVectorStore(VectorStore):
             cursor = conn.cursor()
 
             for vector in vectors:
-                embedding_blob = pickle.dumps(vector.embedding)
+                embedding_blob = serialize_embedding(vector.embedding)
                 metadata_json = json.dumps(vector.metadata)
 
                 cursor.execute("""
@@ -297,7 +378,7 @@ class SQLiteVectorStore(VectorStore):
                 vector_id, embedding_blob, text, metadata_json, timestamp = row
 
                 # Deserialize
-                embedding = pickle.loads(embedding_blob)
+                embedding = deserialize_embedding(embedding_blob)
                 metadata = json.loads(metadata_json)
 
                 # Apply metadata filter if provided
@@ -355,7 +436,7 @@ class SQLiteVectorStore(VectorStore):
 
             vector_id, embedding_blob, text, metadata_json, timestamp = row
 
-            embedding = pickle.loads(embedding_blob)
+            embedding = deserialize_embedding(embedding_blob)
             metadata = json.loads(metadata_json)
 
             return EmbeddingVector(
