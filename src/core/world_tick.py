@@ -6,10 +6,13 @@ AI-driven decisions and updating the world state accordingly.
 """
 
 import asyncio
+import logging
 import time
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass
 from enum import Enum
+
+logger = logging.getLogger(__name__)
 
 from .ai_personality_engine import WorldContext, ActionDecision, AIPersonalityEngine
 from .memory_system import MemorySystem
@@ -97,8 +100,25 @@ class ActionProcessor:
                 events.append(await self._process_work(character_state, decision))
 
             else:
-                # Default processing for unknown actions
-                events.append(f"{char_id} {decision.action_type}")
+                # Issue #7: an action outside the closed vocabulary must not
+                # become a world event or a stored memory. Record the skip as
+                # simulation book-keeping (not character action) and run the
+                # character as idle for this tick.
+                valid = {a.value for a in ActionType}
+                if decision.action_type not in valid:
+                    logger.warning(
+                        "Character %s produced out-of-vocabulary action %r "
+                        "(valid: %s); skipped, ticked as idle.",
+                        char_id, decision.action_type, sorted(valid),
+                    )
+                    events.append(
+                        "[simulation] %s skipped unactionable decision %r"
+                        % (char_id, decision.action_type)
+                    )
+                    decision.action_type = ActionType.IDLE.value
+                    decision.target = None
+                else:
+                    events.append(f"{char_id} {decision.action_type}")
 
             # Update character state
             character_state.current_action = decision.action_type

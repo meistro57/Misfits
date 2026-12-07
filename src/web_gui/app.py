@@ -17,7 +17,11 @@ from src.web_gui.state import GameStateStore
 
 LOGGER = logging.getLogger("misfits.web_gui")
 
-HTML_TEMPLATE = """
+# NOTE: this must stay a RAW string. The template contains JavaScript with
+# backslash escapes inside innerHTML (e.g. "<li class=\"muted\">"). With an
+# ordinary string Python consumes those backslashes and the browser receives
+# `class="muted"` with the quotes stripped, producing invalid JS.
+HTML_TEMPLATE = r"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -121,6 +125,39 @@ HTML_TEMPLATE = """
       color: #f87171;
       margin-top: 8px;
     }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .mode-banner {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      border: 1px solid transparent;
+    }
+    .mode-banner[data-mode="demo"] {
+      background: rgba(245, 158, 11, 0.15);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .mode-banner[data-mode="mock"] {
+      background: rgba(168, 85, 247, 0.15);
+      border-color: #a855f7;
+      color: #d8b4fe;
+    }
+    .mode-banner[data-mode="live"] {
+      background: rgba(34, 197, 94, 0.15);
+      border-color: var(--success);
+      color: var(--success);
+    }
   </style>
 </head>
 <body>
@@ -129,7 +166,8 @@ HTML_TEMPLATE = """
       <h1>Misfits Web GUI</h1>
       <p class="muted">Live view of the neighbourhood chaos.</p>
     </div>
-    <div>
+    <div class="header-actions">
+      <span id="mode-banner" class="mode-banner" hidden></span>
       <button id="chaos-btn">Trigger Chaos</button>
       <button class="secondary" id="refresh-btn">Refresh</button>
     </div>
@@ -137,15 +175,17 @@ HTML_TEMPLATE = """
   <main>
     <section class="card">
       <div class="title">World Status</div>
-      <div id="world-status" class="muted">Loading...</div>
+      <div id="world-status" class="muted">Loading…</div>
       <div id="chaos-status" class="pill" style="margin-top: 12px;">Stable</div>
     </section>
     <section class="card">
       <div class="title">Characters</div>
+      <div id="character-error" class="error" hidden></div>
       <ul id="character-list"></ul>
     </section>
     <section class="card">
       <div class="title">Recent Events</div>
+      <div id="event-error" class="error" hidden></div>
       <ul id="event-list"></ul>
     </section>
   </main>
@@ -159,27 +199,69 @@ HTML_TEMPLATE = """
     const eventList = document.getElementById("event-list");
     const chaosBtn = document.getElementById("chaos-btn");
     const refreshBtn = document.getElementById("refresh-btn");
+    const modeBanner = document.getElementById("mode-banner");
+    const characterError = document.getElementById("character-error");
+    const eventError = document.getElementById("event-error");
+
+    function showError(el, message) {
+      el.textContent = message;
+      el.hidden = false;
+    }
+
+    function clearError(el) {
+      el.textContent = "";
+      el.hidden = true;
+    }
+
+    function applyMode(info) {
+      if (!info || !info.mode) {
+        modeBanner.hidden = true;
+        return;
+      }
+      modeBanner.textContent = info.label || info.mode.toUpperCase();
+      modeBanner.dataset.mode = info.mode;
+      modeBanner.title = info.detail || "";
+      modeBanner.hidden = false;
+    }
 
     async function fetchState() {
       try {
         const response = await fetch(stateUrl);
         if (!response.ok) {
-          throw new Error("Unable to fetch state");
+          throw new Error(`State request failed with HTTP ${response.status}`);
         }
         const data = await response.json();
+        clearError(characterError);
+        clearError(eventError);
+        worldStatus.classList.remove("error");
         renderState(data);
       } catch (error) {
-        worldStatus.textContent = "Error loading state.";
+        // Never leave the operator staring at "Loading...": replace it with
+        // the actual failure, including the browser's own error message.
+        worldStatus.textContent = `Error loading state: ${error.message}`;
         worldStatus.classList.add("error");
+        showError(characterError, `Character list unavailable: ${error.message}`);
+        showError(eventError, `Event list unavailable: ${error.message}`);
+        clearList(characterList);
+        clearList(eventList);
+      }
+    }
+
+    function clearList(list) {
+      while (list.firstChild) {
+        list.removeChild(list.firstChild);
       }
     }
 
     function renderState(data) {
-      worldStatus.textContent = `Weather: ${data.world_summary.weather} · Time: ${data.world_summary.time}`;
+      applyMode(data.mode);
+      const world = data.world_summary || {};
+      worldStatus.textContent = `Weather: ${world.weather} · Time: ${world.time}`;
       chaosStatus.textContent = `Chaos: ${data.chaos_status}`;
 
-      characterList.innerHTML = "";
-      data.characters.forEach(character => {
+      clearList(characterList);
+      const characters = data.characters || [];
+      characters.forEach(character => {
         const item = document.createElement("li");
         item.innerHTML = `
           <div class="character">
@@ -193,12 +275,13 @@ HTML_TEMPLATE = """
         characterList.appendChild(item);
       });
 
-      eventList.innerHTML = "";
-      if (data.recent_events.length === 0) {
+      clearList(eventList);
+      const events = data.recent_events || [];
+      if (events.length === 0) {
         eventList.innerHTML = "<li class=\"muted\">No events yet.</li>";
         return;
       }
-      data.recent_events.forEach(event => {
+      events.forEach(event => {
         const item = document.createElement("li");
         item.textContent = event;
         eventList.appendChild(item);
@@ -209,11 +292,11 @@ HTML_TEMPLATE = """
       try {
         const response = await fetch(chaosUrl, { method: "POST" });
         if (!response.ok) {
-          throw new Error("Chaos event failed");
+          throw new Error(`Chaos trigger failed with HTTP ${response.status}`);
         }
         await fetchState();
       } catch (error) {
-        chaosStatus.textContent = "Chaos: error";
+        chaosStatus.textContent = `Chaos: error — ${error.message}`;
         chaosStatus.classList.add("error");
       }
     });
@@ -257,6 +340,34 @@ def create_app(settings: WebGUISettings | None = None) -> FastAPI:
 
     app = FastAPI(title=app_settings.app_name, lifespan=lifespan)
 
+    def mode_descriptor() -> Dict[str, str]:
+        """Describe whether this server is demo, mock, or live data.
+
+        The web GUI ships with a demo state generator and no LLM backend of its
+        own, so a visitor must be told plainly which one they are looking at
+        rather than being left to assume it is live gameplay.
+        """
+
+        if app_settings.demo_mode:
+            return {
+                "mode": "demo",
+                "label": "Demo mode",
+                "detail": (
+                    "Synthetic neighbourhood data, advanced every "
+                    f"{app_settings.update_interval_seconds:g}s. "
+                    "Not live gameplay."
+                ),
+            }
+        return {
+            "mode": "mock",
+            "label": "Mock provider",
+            "detail": (
+                "Demo generator disabled (MISFITS_WEB_DEMO=false). "
+                "State is whatever has been written to the store; no LLM is "
+                "connected by this server."
+            ),
+        }
+
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:
         return HTML_TEMPLATE
@@ -266,6 +377,7 @@ def create_app(settings: WebGUISettings | None = None) -> FastAPI:
         snapshot = store.get_snapshot()
         return {
             "updated_at": snapshot.updated_at,
+            "mode": mode_descriptor(),
             "chaos_status": snapshot.chaos_status,
             "world_summary": snapshot.world_summary,
             "characters": [character.__dict__ for character in snapshot.characters],

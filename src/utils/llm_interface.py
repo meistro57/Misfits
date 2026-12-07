@@ -20,6 +20,7 @@ class LLMProvider(Enum):
     LM_STUDIO = "lm_studio"
     GPT4ALL = "gpt4all"
     OPENAI_COMPATIBLE = "openai_compatible"
+    MOCK = "mock"
 
 
 @dataclass
@@ -335,7 +336,17 @@ class LLMInterface:
                 self.providers[config.provider] = OllamaProvider(config)
             elif config.provider == LLMProvider.LM_STUDIO:
                 self.providers[config.provider] = LMStudioProvider(config)
+            elif config.provider == LLMProvider.MOCK:
+                self.providers[config.provider] = MockLLMProvider(config)
             # Add other providers as needed
+
+        # Guarantee there is always a usable provider: mock needs no network.
+        # Without this, a first run with no Ollama/LM Studio installed can only
+        # produce the "all_providers_failed" error response.
+        if not self.providers:
+            self.providers[LLMProvider.MOCK] = MockLLMProvider(
+                LLMConfig(provider=LLMProvider.MOCK, model="mock")
+            )
 
     async def __aenter__(self):
         for provider in self.providers.values():
@@ -451,7 +462,6 @@ class MockLLMProvider(BaseLLMProvider):
     async def generate_response(self, prompt: str, context: Dict[str, Any] = None) -> LLMResponse:
         """Generate mock response."""
         import random
-        import asyncio
 
         # Simulate processing time
         await asyncio.sleep(random.uniform(0.5, 2.0))
@@ -477,7 +487,6 @@ class MockLLMProvider(BaseLLMProvider):
                                         context: Dict[str, Any] = None) -> AsyncGenerator[str, None]:
         """Generate mock streaming response."""
         import random
-        import asyncio
 
         response = await self.generate_response(prompt, context)
         words = response.text.split()

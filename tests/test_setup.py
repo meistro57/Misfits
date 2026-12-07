@@ -33,8 +33,9 @@ from setup import (
     setup_directories,
     check_dependencies,
     check_llm_providers,
-    main
+    main,
 )
+import setup  # module handle, for get_project_root() in assertions
 
 
 class TestSetupDatabase(unittest.TestCase):
@@ -190,12 +191,17 @@ class TestSetupConfigFiles(unittest.TestCase):
         # Mock config loader
         mock_loader = MagicMock()
         mock_loader.config_dir = self.test_dir
+        # setup_config_files() now binds the loader to get_project_root()/"data"
+        # and takes the directory from data_dir(), so the test must point that
+        # at its temp tree or it will not exercise the code under test.
+        mock_loader.data_dir.return_value = Path(self.test_dir)
         mock_create_config_loader.return_value = mock_loader
 
         setup_config_files()
 
         # Verify config loader methods were called
         mock_create_config_loader.assert_called_once()
+        mock_create_config_loader.assert_called_once_with(str(Path(setup.get_project_root()) / "data"))
         mock_loader.save_default_config.assert_called_once_with("game_config.yaml")
 
         # Verify simulation mode configs were created
@@ -253,9 +259,15 @@ class TestSetupDirectories(unittest.TestCase):
         os.chdir(self.old_cwd)
         shutil.rmtree(self.test_dir)
 
-    @patch('setup.project_root', new_callable=lambda: Path(tempfile.mkdtemp()))
-    def test_all_directories_created(self, mock_project_root):
+    @patch('setup.get_project_root')
+    def test_all_directories_created(self, mock_get_root):
         """Test that all required directories are created."""
+        # Real Path, not a MagicMock: setup_directories() does Path joins and
+        # mkdir() on this value.
+        mock_root = Path(tempfile.mkdtemp())
+        mock_get_root.return_value = mock_root
+        mock_project_root = mock_root
+
         setup_directories()
 
         expected_dirs = [
@@ -279,7 +291,7 @@ class TestSetupDirectories(unittest.TestCase):
             self.assertTrue(full_path.is_dir(), f"{dir_path} is not a directory")
 
         # Clean up mock project root
-        shutil.rmtree(mock_project_root)
+        shutil.rmtree(mock_root, ignore_errors=True)
 
 
 class TestCheckDependencies(unittest.TestCase):
@@ -313,16 +325,22 @@ class TestCheckLLMProviders(unittest.TestCase):
     def test_ollama_available(self, mock_session):
         """Test when Ollama is available."""
         # Mock successful HTTP response for Ollama
-        mock_response = AsyncMock()
+        # aiohttp's session.get() is NOT a coroutine - it returns an object
+        # that is used directly as an async context manager. Using AsyncMock
+        # for it (a) makes the call a coroutine nobody awaits and (b) makes
+        # the context manager a coroutine too. MagicMock returning a MagicMock
+        # whose __aenter__ is an AsyncMock models the real API correctly.
+        mock_response = MagicMock()
         mock_response.status = 200
-        mock_response.__aenter__.return_value = mock_response
 
-        mock_get = AsyncMock()
+        mock_get = MagicMock()
         mock_get.return_value = mock_response
 
-        mock_session_instance = AsyncMock()
+        mock_session_instance = MagicMock()
         mock_session_instance.get = mock_get
-        mock_session_instance.__aenter__.return_value = mock_session_instance
+
+        mock_session_instance.__aenter__ = AsyncMock(return_value=mock_session_instance)
+        mock_session_instance.__aexit__ = AsyncMock(return_value=False)
 
         mock_session.return_value = mock_session_instance
 
@@ -334,9 +352,10 @@ class TestCheckLLMProviders(unittest.TestCase):
     def test_llm_providers_unavailable(self, mock_session):
         """Test when LLM providers are not available."""
         # Mock failed HTTP requests
-        mock_session_instance = AsyncMock()
+        mock_session_instance = MagicMock()
         mock_session_instance.get.side_effect = Exception("Connection failed")
-        mock_session_instance.__aenter__.return_value = mock_session_instance
+        mock_session_instance.__aenter__ = AsyncMock(return_value=mock_session_instance)
+        mock_session_instance.__aexit__ = AsyncMock(return_value=False)
 
         mock_session.return_value = mock_session_instance
 
@@ -358,7 +377,7 @@ class TestSetupIntegration(unittest.TestCase):
         os.chdir(self.old_cwd)
         shutil.rmtree(self.test_dir)
 
-    @patch('setup.project_root')
+    @patch('setup.get_project_root')
     @patch('setup.check_llm_providers')
     @patch('setup.setup_vector_database')
     @patch('setup.setup_memory_database')
@@ -368,7 +387,10 @@ class TestSetupIntegration(unittest.TestCase):
                                          mock_setup_memory, mock_setup_vector,
                                          mock_check_llm, mock_project_root):
         """Test complete successful setup process."""
-        # Setup mocks
+        # Setup mocks. Return a real Path, not a MagicMock: setup() calls
+        # os.chdir() and Path / directory joins on this value, and a MagicMock
+        # there raises NotADirectoryError / TypeError - a test harness fault
+        # that looks exactly like a product fault.
         mock_project_root.return_value = Path(self.test_dir)
         mock_check_deps.return_value = True
 
